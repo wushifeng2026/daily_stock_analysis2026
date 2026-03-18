@@ -27,6 +27,8 @@ import threading
 from datetime import datetime
 from typing import Optional, Callable
 import time
+import concurrent.futures
+from collections import deque
 
 logger = logging.getLogger(__name__)
 
@@ -275,6 +277,17 @@ class FeishuStreamHandler:
         self._on_message = on_message
         self._reply_client = reply_client
         self._logger = logger
+        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=10, thread_name_prefix="feishu_worker")
+        self._processed_msg_ids = deque(maxlen=1000)
+        self._processed_msg_ids_lock = threading.Lock()
+
+    def shutdown(self) -> None:
+        """关闭线程池"""
+        try:
+            self._executor.shutdown(wait=False)
+            self._logger.info("[Feishu Stream] 线程池已关闭")
+        except Exception as e:
+            self._logger.error(f"[Feishu Stream] 关闭线程池异常: {e}")
 
     @staticmethod
     def _truncate_log_content(text: str, max_len: int = 200) -> str:
@@ -312,8 +325,26 @@ class FeishuStreamHandler:
             if bot_message is None:
                 return
 
+            # 消息去重
+            with self._processed_msg_ids_lock:
+                if bot_message.message_id in self._processed_msg_ids:
+                    self._logger.debug(f"[Feishu Stream] 忽略重复消息: {bot_message.message_id}")
+                    return
+                
+                self._processed_msg_ids.append(bot_message.message_id)
+
             self._log_incoming_message(bot_message)
 
+            # 异步处理消息避免阻塞长连接导致飞书重试
+            self._executor.submit(self._process_message_async, bot_message)
+
+        except Exception as e:
+            self._logger.error(f"[Feishu Stream] 处理消息失败: {e}")
+            self._logger.exception(e)
+
+    def _process_message_async(self, bot_message: BotMessage) -> None:
+        """异步处理消息并发送回复"""
+        try:
             # 调用消息处理回调
             response = self._on_message(bot_message)
 
@@ -325,9 +356,8 @@ class FeishuStreamHandler:
                     at_user=response.at_user,
                     user_id=bot_message.user_id if response.at_user else None
                 )
-
         except Exception as e:
-            self._logger.error(f"[Feishu Stream] 处理消息失败: {e}")
+            self._logger.error(f"[Feishu Stream] 异步处理消息任务失败: {e}")
             self._logger.exception(e)
 
     def _parse_event_message(self, event: 'P2ImMessageReceiveV1') -> Optional[BotMessage]:
@@ -514,7 +544,7 @@ class FeishuStreamClient:
         self._reply_client = FeishuReplyClient(self._app_id, self._app_secret)
 
         # 创建消息处理器
-        handler = FeishuStreamHandler(
+        self._handler = FeishuStreamHandler(
             self._create_message_handler(),
             self._reply_client
         )
@@ -533,7 +563,7 @@ class FeishuStreamClient:
             verification_token=verification_token,
             level=lark.LogLevel.WARNING
         ).register_p2_im_message_receive_v1(
-            handler.handle_message
+            self._handler.handle_message
         ).build()
 
         return event_handler
@@ -599,6 +629,8 @@ class FeishuStreamClient:
     def stop(self) -> None:
         """停止客户端"""
         self._running = False
+        if hasattr(self, '_handler') and self._handler:
+            self._handler.shutdown()
         logger.info("[Feishu Stream] 客户端已停止")
 
     @property
